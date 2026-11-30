@@ -1,10 +1,12 @@
 """
-Answers a question about SynBioHub data with Claude and two tools:
+Answers a question about SynBioHub data with Claude and three tools:
 
   graphrag_retrieve -- graphrag.retrieve: the parts the question is about and
                        their SBOL relations, as text context
   sparql_query      -- readonly_sparql.run: a read-only query over the
                        caller's graphs, for counts, filters and complete lists
+  ontology_terms    -- ontology.expand: a Sequence Ontology role and its
+                       subclasses, so role filters include them
 
 The tool loop runs here, so a web page (SynBioHub's Ask tab) can use it. The
 caller's graphs scope both tools; with none given only public data is used.
@@ -20,6 +22,7 @@ import time
 from typing import Callable, Dict, List, Optional
 
 import graphrag
+import ontology
 import readonly_sparql
 from configManager import ConfigManager
 
@@ -41,9 +44,14 @@ Tools:
   functions or collections. It returns the best-matching parts and their roles,
   sub-parts, parent designs, collections and provenance. Lists marked "top N of
   M by pagerank" are cut.
+  It also lists regulation (represses, activates, produces) where designs
+  model it.
 - sparql_query: for counts, filters (length, role), complete lists and joins.
   The schema and examples are below. Do not use FROM, GRAPH or SERVICE; the
   query already runs over the right data.
+- ontology_terms: roles are Sequence Ontology terms with subclasses (a T7
+  promoter is a promoter). Before counting or listing parts by role, call it
+  and match the role and all its subclasses with the VALUES clause it returns.
 
 Answer in the language of the question, briefly, in Markdown. Cite every part
 you mention as a Markdown link to its URI, e.g. [BBa_B0015](https://...). If the
@@ -56,7 +64,8 @@ TOOLS = [
     {
         'name': 'graphrag_retrieve',
         'description': ('Find the parts a question is about (keyword plus semantic search) and their '
-                        'SBOL relations: roles, sub-parts, parent designs, collections, provenance. '
+                        'SBOL relations: roles, sub-parts, parent designs, collections, provenance, '
+                        'regulation (represses, activates, produces). '
                         'Returns text context with the parts\' URIs.'),
         'input_schema': {
             'type': 'object',
@@ -76,6 +85,17 @@ TOOLS = [
             'type': 'object',
             'properties': {'query': {'type': 'string', 'description': 'The SPARQL query.'}},
             'required': ['query'],
+        },
+    },
+    {
+        'name': 'ontology_terms',
+        'description': ('A Sequence Ontology role and all its subclasses (e.g. promoter -> inducible, '
+                        'T7 promoters, ...), with a SPARQL VALUES clause matching every one of them.'),
+        'input_schema': {
+            'type': 'object',
+            'properties': {'term': {'type': 'string',
+                                    'description': 'Role name (promoter, terminator, CDS, RBS) or SO id.'}},
+            'required': ['term'],
         },
     },
 ]
@@ -134,6 +154,8 @@ def run_tool(name: str, tool_input: Dict, graphs: List[str], uri2rank: Optional[
         endpoint = config_manager.load_config()['sparql_endpoint']
         return readonly_sparql.format_results(
             readonly_sparql.run(str(tool_input.get('query', '')), sparql_graphs(graphs), endpoint))
+    if name == 'ontology_terms':
+        return ontology.expand(str(tool_input.get('term', '')))
     raise ValueError(f'Unknown tool {name}')
 
 

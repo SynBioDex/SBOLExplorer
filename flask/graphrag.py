@@ -5,9 +5,12 @@ The SBOL data in Virtuoso is already a curated knowledge graph, so unlike
 text-based GraphRAG there is no LLM entity-extraction step. Retrieval is:
 
   1. seeds   -- Elasticsearch text search (the same match /search uses,
-                weighted by pagerank) finds the parts the question names;
+                weighted by pagerank) and, when vector search is on, kNN
+                search by meaning, taken in turns, find the parts the
+                question is about;
   2. expand  -- SPARQL walks the SBOL relations around each seed
-                (roles, sub-parts, parent designs, collections, provenance);
+                (roles, sub-parts, parent designs, collections, provenance,
+                and regulation: represses, activates, produces);
   3. prune   -- hub nodes (a terminator used by thousands of designs, a
                 collection with thousands of members) are cut to the
                 highest-pagerank neighbours;
@@ -16,9 +19,11 @@ text-based GraphRAG there is no LLM entity-extraction step. Retrieval is:
 
 This module only retrieves; it never calls an LLM.
 """
+import re
 from typing import Dict, Iterable, List, Optional
 
 import facets
+import ontology
 import query
 import search
 from configManager import ConfigManager
@@ -50,6 +55,24 @@ RELATIONS = {
     'has_member':   {'pattern': '$S sbol2:member ?n .', 'expand': True},
     'derived_from': {'pattern': '$S prov:wasDerivedFrom ?n .', 'expand': True},
     'derived_into': {'pattern': '?n prov:wasDerivedFrom $S .', 'expand': True},
+}
+
+# Regulation lives in ModuleDefinitions: an Interaction's Participations give
+# each FunctionalComponent a role, and the roles fix the direction. A part's
+# neighbours across an interaction are named by (its role, their role), e.g.
+# the inhibitor of an inhibition "represses" the inhibited promoter.
+SBO_ROLES = {
+    '0000020': 'inhibitor', '0000642': 'inhibited',
+    '0000459': 'stimulator', '0000643': 'stimulated',
+    '0000645': 'template', '0000011': 'product',
+}
+INTERACTION_RELATIONS = {
+    ('inhibitor', 'inhibited'): 'represses',
+    ('inhibited', 'inhibitor'): 'repressed_by',
+    ('stimulator', 'stimulated'): 'activates',
+    ('stimulated', 'stimulator'): 'activated_by',
+    ('template', 'product'): 'produces',
+    ('product', 'template'): 'produced_by',
 }
 
 # Rows fetched per relation before pagerank pruning. Virtuoso cannot order by
@@ -221,8 +244,48 @@ def neighbours(uri: str, relation: str, graphs: List[str]) -> List[Dict]:
     return list(seen.values())
 
 
+def sbo_role(uri: str) -> Optional[str]:
+    match = re.search(r'SBO[:_](\d{7})', uri or '')
+    return SBO_ROLES.get(match.group(1)) if match else None
+
+
+def interaction_neighbours(uri: str, graphs: List[str]) -> Dict[str, List[Dict]]:
+    """
+    Parts uri regulates or is regulated by, per relation in
+    INTERACTION_RELATIONS: one query over every interaction uri takes part in.
+    """
+    rows = run_sparql(f'''
+    SELECT DISTINCT ?n ?myRole ?otherRole ?displayId ?title WHERE {{
+        GRAPH ?g {{
+            ?fc sbol2:definition <{uri}> .
+            ?p sbol2:participant ?fc ; sbol2:role ?myRole .
+            ?i sbol2:participation ?p , ?q .
+            FILTER(?q != ?p)
+            ?q sbol2:participant ?otherFc ; sbol2:role ?otherRole .
+            ?otherFc sbol2:definition ?n .
+            FILTER(?n != <{uri}>)
+            OPTIONAL {{ ?n sbol2:displayId ?displayId . }}
+            OPTIONAL {{ ?n dcterms:title ?title . }}
+        }}
+        {graph_clause(graphs)}
+    }} LIMIT {FETCH_CAP + 1}''')
+    out: Dict[str, Dict[str, Dict]] = {}
+    for row in rows:
+        relation = INTERACTION_RELATIONS.get((sbo_role(row.get('myRole')), sbo_role(row.get('otherRole'))))
+        if not relation:
+            continue
+        node = out.setdefault(relation, {}).setdefault(row['n'], {'uri': row['n']})
+        for key in ('displayId', 'title'):
+            if row.get(key) and key not in node:
+                node[key] = row[key]
+    return {relation: list(nodes.values()) for relation, nodes in out.items()}
+
+
 def label(node: Dict, relation: Optional[str] = None) -> str:
-    if relation in ('role', 'sbol_type'):
+    if relation == 'role':
+        kind = ontology.kind_of(node['uri'])  # a T7 promoter role reads "... (a kind of promoter)"
+        return facets.role_label(node['uri']) + (f' (a kind of {kind})' if kind else '')
+    if relation == 'sbol_type':
         return facets.role_label(node['uri'])
     return node.get('title') or node.get('displayId') or facets.short_name(node['uri'])
 
@@ -254,8 +317,11 @@ def retrieve(question: str, graphs: Optional[List[str]] = None, k: int = 5, hops
     for hop in range(hops):
         next_frontier = []
         for uri in frontier:
-            for relation, spec in RELATIONS.items():
-                found = neighbours(uri, relation, graphs)
+            by_relation = {relation: (neighbours(uri, relation, graphs), spec['expand'])
+                           for relation, spec in RELATIONS.items()}
+            by_relation.update({relation: (found, True)
+                                for relation, found in interaction_neighbours(uri, graphs).items()})
+            for relation, (found, expand) in by_relation.items():
                 if len(found) > max_neighbors:
                     truncated.append({'uri': uri, 'relation': relation, 'kept': max_neighbors,
                                       'found': f'>{FETCH_CAP}' if len(found) > FETCH_CAP else len(found)})
@@ -264,7 +330,7 @@ def retrieve(question: str, graphs: Optional[List[str]] = None, k: int = 5, hops
                 for n in found:
                     triples.append({'subject': uri, 'predicate': relation, 'object': n['uri'],
                                     'object_label': label(n, relation)})
-                    if not spec['expand'] or n['uri'] in nodes:
+                    if not expand or n['uri'] in nodes:
                         continue
                     if len(nodes) >= max_nodes:
                         continue

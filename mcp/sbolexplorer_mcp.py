@@ -11,6 +11,8 @@ Tools:
                        and their SBOL relations, as text context
   sparql_query      -- a read-only SPARQL query over the public graph, for
                        counts, filters and anything /graphrag does not cover
+  ontology_terms    -- a Sequence Ontology role and its subclasses, so role
+                       filters include them (a T7 promoter is a promoter)
   sparql_schema     -- prefixes, data model and example queries to write
                        sparql_query queries from
 
@@ -29,8 +31,9 @@ import sys
 import requests
 from mcp.server.mcpserver import MCPServer
 
-# The read-only guard and schema are shared with SBOLExplorer's /ask.
+# The read-only guard, schema and ontology are shared with SBOLExplorer's /ask.
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'flask'))
+import ontology  # noqa: E402
 import readonly_sparql  # noqa: E402
 
 EXPLORER_URL = os.environ.get('EXPLORER_URL', 'http://localhost:13162').rstrip('/')
@@ -49,8 +52,8 @@ def graphrag_retrieve(question: str, k: int = 5, hops: int = 1, max_neighbors: i
     Use this first for questions about specific parts, devices or collections
     ("what is BBa_B0015?", "which designs use GFP?", "parts that stop
     transcription"). Seeds come from keyword plus semantic search; their roles,
-    sub-parts, parent designs, collections and provenance are read from the
-    knowledge graph. Answer from this context and cite the <URIs>. Lists marked
+    sub-parts, parent designs, collections, provenance and regulation
+    (represses, activates, produces) are read from the knowledge graph. Answer from this context and cite the <URIs>. Lists marked
     "top N of M by pagerank" are cut; use sparql_query for complete lists or counts.
 
     Args:
@@ -83,6 +86,20 @@ def sparql_query(query: str) -> str:
     """
     try:
         return readonly_sparql.format_results(readonly_sparql.run(query, [PUBLIC_GRAPH], SPARQL_ENDPOINT))
+    except ValueError as e:
+        return f'Error: {e}'
+
+
+@server.tool()
+def ontology_terms(term: str) -> str:
+    """A Sequence Ontology role and all its subclasses, with a SPARQL VALUES clause.
+
+    Roles have subclasses (a T7 promoter is a promoter). Before counting or
+    listing parts by role with sparql_query, call this and match every term it
+    returns. Accepts a name (promoter, terminator, CDS, RBS) or an SO id.
+    """
+    try:
+        return ontology.expand(term)
     except ValueError as e:
         return f'Error: {e}'
 

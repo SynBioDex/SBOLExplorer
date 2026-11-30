@@ -23,14 +23,37 @@ class GraphClauseTests(unittest.TestCase):
 
 class RetrieveTests(unittest.TestCase):
     def run_retrieve(self, graph, **kwargs):
-        """graph: {(uri, relation): [neighbour uris]}"""
+        """graph: {(uri, relation): [neighbour uris]}, relation from RELATIONS or INTERACTION_RELATIONS"""
+        def node(n):
+            return {'uri': n, 'title': n.split('/')[-2]}
+
         def neighbours(uri, relation, graphs):
-            return [{'uri': n, 'title': n.split('/')[-2]} for n in graph.get((uri, relation), [])]
+            return [node(n) for n in graph.get((uri, relation), [])]
+
+        def interaction_neighbours(uri, graphs):
+            return {relation: [node(n) for n in found] for (subject, relation), found in graph.items()
+                    if subject == uri and relation in graphrag.INTERACTION_RELATIONS.values()}
 
         with mock.patch('graphrag.find_seeds', return_value=[seed()]), \
                 mock.patch('graphrag.neighbours', side_effect=neighbours), \
+                mock.patch('graphrag.interaction_neighbours', side_effect=interaction_neighbours), \
                 mock.patch('graphrag.node_details', return_value={}):
             return graphrag.retrieve('gfp', **kwargs)
+
+    def test_regulation_is_listed_and_walked(self):
+        repressor, target = 'https://x/TetR/1', 'https://x/pTet/1'
+        result = self.run_retrieve({(SEED, 'produces'): [repressor], (repressor, 'represses'): [target]}, hops=2)
+        self.assertIn({'subject': SEED, 'predicate': 'produces', 'object': repressor, 'object_label': 'TetR'},
+                      result['triples'])
+        self.assertIn({'subject': repressor, 'predicate': 'represses', 'object': target, 'object_label': 'pTet'},
+                      result['triples'])
+        self.assertIn('  produces: TetR <https://x/TetR/1>', result['context'])
+
+    def test_subclass_roles_say_which_common_role_they_are(self):
+        t7 = 'http://identifiers.org/so/SO:0001207'
+        result = self.run_retrieve({(SEED, 'role'): [t7]})
+        self.assertEqual([t['object_label'] for t in result['triples']],
+                         ['T7_RNA_Polymerase_Promoter (a kind of promoter)'])
 
     def test_hub_neighbours_are_pruned_by_pagerank(self):
         parents = [f'https://x/p{i}/1' for i in range(30)]
@@ -61,6 +84,23 @@ class RetrieveTests(unittest.TestCase):
 
         capped = self.run_retrieve(graph, hops=2, max_nodes=1)
         self.assertEqual([n['uri'] for n in capped['nodes']], [SEED])
+
+
+class InteractionNeighboursTests(unittest.TestCase):
+    def test_participant_roles_give_the_relation_and_its_direction(self):
+        sbo = 'http://identifiers.org/biomodels.sbo/SBO:'
+        rows = [
+            {'n': 'https://x/pTet/1', 'myRole': sbo + '0000020', 'otherRole': sbo + '0000642', 'displayId': 'pTet'},
+            {'n': 'https://x/tetR/1', 'myRole': sbo + '0000011', 'otherRole': sbo + '0000645', 'title': 'tetR'},
+            {'n': 'https://x/other/1', 'myRole': sbo + '0000020', 'otherRole': sbo + '0000019'},  # modifier: skipped
+        ]
+        with mock.patch('graphrag.run_sparql', return_value=rows) as run:
+            found = graphrag.interaction_neighbours(SEED, ['https://synbiohub.org/public'])
+        self.assertEqual(found, {'represses': [{'uri': 'https://x/pTet/1', 'displayId': 'pTet'}],
+                                 'produced_by': [{'uri': 'https://x/tetR/1', 'title': 'tetR'}]})
+        sparql = run.call_args.args[0]
+        self.assertIn(f'?fc sbol2:definition <{SEED}>', sparql)
+        self.assertIn('VALUES ?g { <https://synbiohub.org/public> }', sparql)
 
 
 def hit(uri):

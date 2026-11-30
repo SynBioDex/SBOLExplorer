@@ -86,6 +86,19 @@ class AskTests(unittest.TestCase):
         self.assertTrue(tool_result['is_error'])
         self.assertTrue(tool_result['content'].startswith('Error:'))
 
+    def test_ontology_terms_expands_roles_and_unknown_terms_are_errors(self):
+        client = FakeClient(
+            reply('tool_use', tool_use('t1', 'ontology_terms', {'term': 'promoter'}),
+                  tool_use('t2', 'ontology_terms', {'term': 'not a role'})),
+            reply('end_turn', text('done')))
+        result = ask.ask('how many promoters?', client=client)
+        expanded, unknown = result['steps']
+        self.assertIn('SO:0001207 T7_RNA_Polymerase_Promoter', expanded['output'])
+        self.assertNotIn('error', expanded)
+        self.assertTrue(unknown['error'])
+        self.assertEqual([t['name'] for t in client.requests[0]['tools']],
+                         ['graphrag_retrieve', 'sparql_query', 'ontology_terms'])
+
     def test_stops_after_the_round_limit_without_running_more_tools(self):
         calls = [reply('tool_use', tool_use(f't{i}', 'graphrag_retrieve', {'question': 'x'}))
                  for i in range(ask.MAX_TOOL_ROUNDS + 1)]

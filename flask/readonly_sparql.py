@@ -118,10 +118,20 @@ Provenance: ?part prov:wasDerivedFrom ?source .
 Systems (ModuleDefinition), where present: sbol2:module, sbol2:functionalComponent,
   sbol2:interaction ?i . ?i sbol2:type ?interactionType ;
   sbol2:participation ?p . ?p sbol2:role ?participantRole ; sbol2:participant ?fc .
+  ?fc sbol2:definition ?part . Interaction types and participant roles are SBO
+  terms (<http://identifiers.org/biomodels.sbo/SBO:0000169>): inhibition 0000169
+  (inhibitor 0000020, inhibited 0000642), stimulation 0000170 (stimulator 0000459,
+  stimulated 0000643), genetic production 0000589 (template 0000645, product 0000011).
 
 Examples:
-# How many terminators are there?
+# How many terminators are there? (exact role only; roles have subclasses, see below)
 SELECT (COUNT(DISTINCT ?p) AS ?n) WHERE { ?p a sbol2:ComponentDefinition ; sbol2:role so:0000141 . }
+
+# How many promoters, including subclasses such as T7 promoters? Get the VALUES
+# list from the ontology_terms tool when it is available.
+SELECT (COUNT(DISTINCT ?p) AS ?n) WHERE {
+  VALUES ?role { so:0000167 so:0001207 <http://purl.obolibrary.org/obo/SO_0000167> }
+  ?p a sbol2:ComponentDefinition ; sbol2:role ?role . }
 
 # Terminators shorter than 50 bp
 SELECT ?p ?id (STRLEN(?dna) AS ?bp) WHERE {
